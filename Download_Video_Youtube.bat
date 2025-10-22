@@ -153,7 +153,7 @@ goto :eof
 			echo Elemento !NumPart! es %%~nxfl 
 			curl --request POST ^
 			 --url https://api.openai.com/v1/audio/transcriptions ^
-			 -H "Authorization: Bearer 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" ^
+			 -H "Authorization: Bearer [YOUR KEY]" ^
 			 -H "Content-Type: multipart/form-data" ^
 			 -F file=@"%%~nxfl" ^
 			 -F prompt="Te enviare una serie de ficheros mp3 de una misma conversacion para transcribir, este es el !NumPart! de !NumFch! ficheros en total. Cuando recibas cada uno respondeme 'Recibido', por favor transcribelo al finalizar envio." ^
@@ -165,7 +165,7 @@ goto :eof
 			echo !NumPart! %%~nxfl 
 			curl --request POST ^
 			 --url https://api.openai.com/v1/audio/transcriptions ^
-			 -H "Authorization: Bearer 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" ^
+			 -H "Authorization: Bearer [YOUR KEY]" ^
 			 -H "Content-Type: multipart/form-data" ^
 			 -F file=@"%%~nxfl" ^
 			 -F prompt="Fichero MP3 !NumPart! de !NumFch!." ^
@@ -180,7 +180,7 @@ goto :eof
 	set prompt=%~2
 	curl --request POST ^
 	 --url https://api.openai.com/v1/audio/transcriptions ^
-	 -H "Authorization: Bearer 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" ^
+	 -H "Authorization: Bearer [YOUR KEY]" ^
 	 -H "Content-Type: multipart/form-data" ^
 	 -F file=@"!file!" ^
 	 -F prompt="!prompt!" ^
@@ -206,4 +206,5 @@ echo 		* y copias la url de este link.
 echo !ESC![1;7mUSO:!ESC![0m
 echo 	Download_Video_Youtube.bat [MODE] "[URL]"
 exit 1
+
 goto :eof
