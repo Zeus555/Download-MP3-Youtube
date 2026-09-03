@@ -1,0 +1,24 @@
+## Copilot
+¡Claro! yt-dlp es una herramienta de línea de comandos para descargar videos y audio de varios sitios web. Aquí tienes un resumen de los principales comandos:
+- Instalación en Linux:
+    - Recomendado oficialmente: Instala yt-dlp desde la fuente oficial.
+    - Pip: pip install yt-dlp.
+    - Repositorios oficiales de Linux: Instala desde los repositorios de tu distribución.
+    - Android (Termux): Instala yt-dlp en Android.
+    - Asegúrate de tener FFmpeg instalado.
+- Descargar videos:
+    - Video o lista de reproducción: yt-dlp URL.
+    - Múltiples videos en paralelo: yt-dlp -o '%(title)s.%(ext)s' URL1 URL2 ....
+    - Solo audio: yt-dlp -x URL.
+- Opciones avanzadas:
+    - Ver formatos disponibles: yt-dlp -F URL.
+    - Tamaño de videos: yt-dlp --list-formats URL.
+    - Calidad y formato específicos: yt-dlp -f FORMATO URL.
+    - Límites de tamaño: yt-dlp --min-filesize TAMAÑO URL.
+    - Descargar por fecha: yt-dlp --date DATE URL.
+- Otros comandos:
+    - Descargar por ID: yt-dlp --playlist-items ITEM1,ITEM2 URL.
+    - Limitar por edad: yt-dlp --age-limit EDAD URL.
+    - Límite de velocidad: yt-dlp --limit-rate VELOCIDAD URL.
+    - Continuar descargas: yt-dlp -c URL.
+Recuerda usar yt-dlp de manera responsable y legal. No descargues contenido protegido por derechos de autor sin permiso.

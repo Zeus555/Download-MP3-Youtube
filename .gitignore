@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Local media database and downloads
+Datos/
+Log/
+*.log
+*.db
+
+# Credentials and secrets
+*.env
+config.env
+Script/config.env
+.env
+.gemini/
+Script/API Youtube.txt
+cookies*
+*.session
+
+# OS artifacts
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Transcripciones y material con copyright (no publicar)
+Script/Interview*.txt
