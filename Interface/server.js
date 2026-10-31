@@ -606,6 +606,29 @@ async function resolveAndQueueSongs(songsList) {
     }
 }
 
+// Devuelve el ID si el texto es un enlace directo a un video de YouTube (shorts, watch, youtu.be, embed, live)
+function extractYoutubeVideoId(text) {
+    let parsed;
+    try {
+        parsed = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    } catch (e) {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^(www|m|music)\./, '');
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    let id = null;
+
+    if (host === 'youtu.be') {
+        id = segments[0];
+    } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+        if (segments[0] === 'watch') id = parsed.searchParams.get('v');
+        else if (['shorts', 'embed', 'live', 'v'].includes(segments[0])) id = segments[1];
+    }
+
+    return id && /^[\w-]{11}$/.test(id) ? id : null;
+}
+
 // --- Endpoints de API ---
 
 // 1. Buscar videos en Youtube
@@ -614,7 +637,12 @@ app.get('/api/search', (req, res) => {
     if (!query) return res.status(400).json({ error: 'Búsqueda requerida' });
 
     console.log(`Buscando en YouTube: ${query}`);
-    const process = spawn('yt-dlp', [`ytsearch15:${query}`, '--dump-json', '--flat-playlist'], { windowsHide: true });
+    // Un enlace directo se consulta tal cual: como texto de búsqueda YouTube no devuelve nada
+    const videoId = extractYoutubeVideoId(query);
+    const searchArgs = videoId
+        ? ['--dump-json', '--no-playlist', `https://www.youtube.com/watch?v=${videoId}`]
+        : [`ytsearch15:${query}`, '--dump-json', '--flat-playlist'];
+    const process = spawn('yt-dlp', searchArgs, { windowsHide: true });
 
     let stdout = '';
     let stderr = '';
@@ -635,7 +663,7 @@ app.get('/api/search', (req, res) => {
                     return {
                         id: data.id,
                         title: data.title,
-                        thumbnail: (data.thumbnails && data.thumbnails.length > 0) ? data.thumbnails[0].url : `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg`,
+                        thumbnail: data.thumbnail || ((data.thumbnails && data.thumbnails.length > 0) ? data.thumbnails[0].url : `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg`),
                         url: data.url || `https://www.youtube.com/watch?v=${data.id}`,
                         duration: data.duration_string || 'N/A',
                         isPlaylist: data._type === 'playlist' || data.webpage_url_basename === 'playlist' || (data.url && data.url.includes('list='))
