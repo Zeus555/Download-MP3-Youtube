@@ -3,6 +3,7 @@ node_modules/
 
 # Local media database and downloads
 Datos/
+Temporal/
 Log/
 *.log
 *.db
