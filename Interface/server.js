@@ -1134,6 +1134,8 @@ app.post('/api/library/rename', (req, res) => {
 
     try {
         renombrarArchivo(oldFilename, newFilename);
+        // Un video no tiene otro sitio donde corregir su título, y es lo que Telegram pone debajo: pasa a ser su nombre nuevo.
+        if (/\.mp4$/i.test(newFilename) && fichas.de(newFilename)) fichas.editar(newFilename, { titulo: path.basename(newFilename, path.extname(newFilename)), artista: '' });
         res.json({ message: 'Archivo renombrado correctamente.', newFilename });
     } catch (e) {
         if (!e.http) console.error("Error al renombrar archivo:", e);

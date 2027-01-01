@@ -91,6 +91,11 @@ test('de YouTube a Telegram, y ordenar lo que ya estaba', { timeout: 90000 }, as
         const antes = llego.length, r = await trabajo((await pide('/api/action', { id: 'aaaaaaaaaa3', action: 'mp3' })).jobs[0]);
         assert.deepEqual([r.status, r.yaEstaba, r.file, llego.length], ['completed', true, 'Los Faroles - Luna de Papel.mp3', antes]); fs.rmSync(path.join(datos, 'Los Faroles - Luna de Papel.mp3'));
     });
+    await t.test('un video renombrado se envía con su nombre nuevo', async () => {
+        await pide('/api/library/rename', { oldFilename: 'Rutina piernas y pecho.mp4', newFilename: 'Gimnasio Casa - Piernas.mp4' });
+        await pide('/api/telegram/send', { filename: 'Gimnasio Casa - Piernas.mp4' });
+        const m = llego.at(-1); assert.deepEqual([m.metodo, m.caption, m.video.nombre], ['sendVideo', 'Gimnasio Casa - Piernas', 'Gimnasio Casa - Piernas.mp4']);
+    });
     await t.test('se cancela, y lo que YouTube no da se explica', async () => {
         const { jobs } = await pide('/api/action', { id: 'aaaaaaaaaa4', action: 'mp4' }); await espera(async () => (await pide('/api/jobs')).find(j => j.id === jobs[0] && j.progress > 3));
         assert.equal((await pide('/api/jobs/cancel', { id: jobs[0] })).ok, true); assert.equal((await trabajo(jobs[0])).error, 'Cancelada.');
@@ -122,7 +127,7 @@ test('de YouTube a Telegram, y ordenar lo que ya estaba', { timeout: 90000 }, as
     });
     await t.test('solo se deja usar desde esta laptop', async () => {
         const cruda = (casa, ruta, cab = {}, metodo = 'GET') => new Promise(b => { const r = http.request({ host: casa, port: puerto, path: ruta, method: metodo, timeout: 4000, headers: cab }, x => { x.resume(); b(x.statusCode); }); r.on('timeout', () => r.destroy()); r.on('error', () => b('cerrado')); r.end(); });
-        const archivo = path.join(datos, 'Rutina piernas y pecho.mp4'), borrar = '/api/library?file=' + encodeURIComponent(path.basename(archivo)), web = { origin: 'https://ejemplo.net', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' }, enlace = { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
+        const archivo = path.join(datos, 'Gimnasio Casa - Piernas.mp4'), borrar = '/api/library?file=' + encodeURIComponent(path.basename(archivo)), web = { origin: 'https://ejemplo.net', 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' }, enlace = { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
         assert.ok(fs.existsSync(archivo));
         for (const cab of [web, { origin: 'https://ejemplo.net' }, { origin: 'null' }, { origin: 'http://127.0.0.1:3014', 'sec-fetch-site': 'same-site' }, { host: 'ejemplo.net:' + puerto }, { host: 'localhost.ejemplo.net' }]) assert.equal(await cruda('127.0.0.1', borrar, cab, 'DELETE'), 403, JSON.stringify(cab));
         assert.ok(fs.existsSync(archivo), 'nadie de fuera borra nada');
