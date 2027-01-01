@@ -76,6 +76,10 @@ document.addEventListener('DOMContentLoaded', () => {
     startJobsPolling();
     // Cargar clave de API en segundo plano
     checkApiKeyStatus();
+
+    // El reproductor de Sentinel Phone abre esta página con lo que se estaba buscando
+    const pedido = new URLSearchParams(location.search).get('q');
+    if (pedido) { searchInput.value = pedido; performSearch(); }
 });
 
 // Cambiar de pestaña programáticamente
@@ -390,7 +394,7 @@ function renderJobs(jobs) {
                 detailsText = `${job.speed || ''} - ETA: ${job.eta || ''}`;
             }
         } else if (job.status === 'converting') {
-            statusText = 'Procesando audio...';
+            statusText = { datos: 'Poniendo título, artista y carátula...', enviando: 'Enviando a Telegram...' }[job.fase] || 'Procesando audio...';
             progressVal = 95;
         } else if (job.status === 'transcribing') {
             statusText = 'Generando Transcripción...';
@@ -398,6 +402,7 @@ function renderJobs(jobs) {
         } else if (job.status === 'completed') {
             statusText = 'Finalizado';
             progressVal = 100;
+            if (job.telegram) detailsText = job.telegram.ok ? 'Enviado a Telegram' : `No se envió a Telegram: ${job.telegram.error}`;
         } else if (job.status === 'failed') {
             statusText = 'Fallo';
             detailsText = job.error || 'Error desconocido';

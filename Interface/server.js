@@ -1,20 +1,40 @@
 const express = require('express');
-const cors = require('cors');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const PDFDocument = require('pdfkit');
 require('dotenv').config({ path: path.resolve(__dirname, '../Script/config.env') });
 
-const app = express();
-const port = 3333;
+const { Fichas, pie, nombreDeArchivo, principal, llano, elegir, duerme } = require('./fichas');
 
-app.use(cors());
+const app = express();
+const port = Number(process.env.TECHNO_PORT) || 3333;
+
+// Solo desde esta laptop (2026-12-27). Aquí se borran archivos y se cambian claves, y antes lo
+// podía hacer cualquier equipo de la WiFi o cualquier página abierta en el navegador. Ahora no
+// escucha en la red (ver app.listen, al final) y solo atiende a su propia página y a programas
+// de aquí, como el panel. Desde otra web solo se puede llegar con un enlace a la portada.
+const DE_AQUI = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+app.use((req, res, next) => {
+    const casa = req.headers.host || '', sitio = req.headers['sec-fetch-site'], origen = req.headers.origin;
+    const enlace = req.method === 'GET' && req.path === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
+    const ajena = (sitio && sitio !== 'same-origin' && sitio !== 'none') || (origen && origen !== `http://${casa}`);
+    if (!DE_AQUI.test(casa) || (ajena && !enlace)) return res.status(403).json({ error: 'No permitido.' });
+    next();
+});
 app.use(express.json());
 app.use(express.static('public'));
 
-const DIR_DATOS = path.resolve(__dirname, '../Datos');
+// TECHNO_DATOS, para probar sin tocar la biblioteca de verdad
+const DIR_DATOS = path.resolve(process.env.TECHNO_DATOS || path.join(__dirname, '../Datos'));
 const DIR_SCRIPT = path.resolve(__dirname, '../Script');
+// Lo que se está bajando va aparte: a la biblioteca solo llegan archivos enteros.
+const DIR_TEMPORAL = path.resolve(DIR_DATOS, '../Temporal');
+if (!fs.existsSync(DIR_DATOS)) fs.mkdirSync(DIR_DATOS, { recursive: true });
+fs.rmSync(DIR_TEMPORAL, { recursive: true, force: true });
+
+// Título, artista, álbum, año, género y carátula de cada canción (ver fichas.js)
+const fichas = new Fichas({ datos: DIR_DATOS });
 
 // Servir la biblioteca de medios como archivos estáticos
 app.use('/library-files', express.static(DIR_DATOS));
@@ -122,7 +142,7 @@ async function transcribeAudio(filePath, job) {
         const formData = new FormData();
         formData.append('file', fileBlob, path.basename(filePath));
         formData.append('model', 'whisper-1');
-        formData.append('language', 'es');
+        if (job.idioma !== 'auto') formData.append('language', job.idioma || 'es');
 
         const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
             method: 'POST',
@@ -182,7 +202,7 @@ async function transcribeAudio(filePath, job) {
             const formData = new FormData();
             formData.append('file', segmentBlob, files[i]);
             formData.append('model', 'whisper-1');
-            formData.append('language', 'es');
+            if (job.idioma !== 'auto') formData.append('language', job.idioma || 'es');
 
             const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
                 method: 'POST',
@@ -208,111 +228,193 @@ async function transcribeAudio(filePath, job) {
     }
 }
 
-// Envío a Telegram Helper
-async function sendFileToTelegram(filename) {
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
-    const chatId = process.env.TELEGRAM_CHAT_ID;
+// ---- Telegram
+const TELEGRAM_API = process.env.TELEGRAM_API_URL || 'https://api.telegram.org';
+const PAUSA_TELEGRAM = Number(process.env.TELEGRAM_PAUSA ?? 3100);   // un bot no puede pasar de 20 mensajes por minuto en un mismo canal
+const MAX_BOT = 49.9 * 1024 * 1024;
+let turnoTelegram = Promise.resolve();
+let ultimoEnvio = 0;
 
-    if (!botToken || !chatId) {
-        throw new Error('Telegram Bot Token o Chat ID no configurados.');
-    }
-
-    const filePath = path.resolve(DIR_DATOS, filename);
-    if (!filePath.startsWith(DIR_DATOS) || !fs.existsSync(filePath)) {
-        throw new Error('El archivo no existe en el servidor.');
-    }
-
-    const stats = fs.statSync(filePath);
-    const fileSizeMB = stats.size / (1024 * 1024);
-    
-    if (fileSizeMB > 49.9) {
-        throw new Error(`El archivo supera el límite de 50MB de Telegram (${fileSizeMB.toFixed(1)}MB).`);
-    }
-
-    const ext = path.extname(filename).toLowerCase();
-    let apiMethod = 'sendDocument';
-    let paramName = 'document';
-    let finalFilePath = filePath;
-    let isTempFile = false;
-
-    if (ext === '.mp3') {
-        apiMethod = 'sendAudio';
-        paramName = 'audio';
-    } else if (ext === '.mp4') {
-        apiMethod = 'sendVideo';
-        paramName = 'video';
-    } else if (ext === '.txt') {
-        apiMethod = 'sendDocument';
-        paramName = 'document';
-        
-        const pdfFilename = filename.replace(/\.txt$/i, '.pdf');
-        finalFilePath = path.resolve(DIR_DATOS, `temp_${Date.now()}_${path.basename(pdfFilename)}`);
-        isTempFile = true;
-
-        await new Promise((resolvePDF, rejectPDF) => {
-            const doc = new PDFDocument({ margin: 50, size: 'A4' });
-            const writeStream = fs.createWriteStream(finalFilePath);
-            
-            doc.pipe(writeStream);
-            
-            const title = path.basename(filename, '.txt');
-            doc.font('Helvetica-Bold').fontSize(18).text(title, { align: 'center' });
-            doc.moveDown(1.5);
-            
-            const textContent = fs.readFileSync(filePath, 'utf8');
-            doc.font('Helvetica').fontSize(11).lineGap(4).text(textContent, {
-                align: 'justify',
-                paragraphGap: 10
-            });
-            
-            doc.end();
-            
-            writeStream.on('finish', () => resolvePDF());
-            writeStream.on('error', (err) => rejectPDF(err));
-        });
-    }
-
-    const fileBuffer = fs.readFileSync(finalFilePath);
-    let mimeType = 'application/octet-stream';
-    if (ext === '.mp3') mimeType = 'audio/mp3';
-    else if (ext === '.mp4') mimeType = 'video/mp4';
-    else if (ext === '.txt') mimeType = 'application/pdf';
-
-    const fileBlob = new Blob([fileBuffer], { type: mimeType });
-    const formData = new FormData();
-    
-    const tgFilename = ext === '.txt' ? path.basename(filename).replace(/\.txt$/i, '.pdf') : path.basename(filename);
-    
-    formData.append(paramName, fileBlob, tgFilename);
-    formData.append('chat_id', chatId);
-
-    if (ext === '.txt') {
-        formData.append('caption', `Transcripción en PDF: ${path.basename(filename, '.txt')}`);
-    } else {
-        formData.append('caption', `Archivo enviado desde Techno Beat: ${tgFilename}`);
-    }
-
-    const tgResponse = await fetch(`https://api.telegram.org/bot${botToken}/${apiMethod}`, {
-        method: 'POST',
-        body: formData
+// De uno en uno y sin prisa. Si Telegram pide esperar, se espera y se repite.
+// armar() hace el cuerpo de nuevo en cada intento, porque solo se puede mandar una vez.
+function pedirTelegram(metodo, armar) {
+    const va = turnoTelegram.then(async () => {
+        for (let i = 0; ; i++) {
+            await duerme(Math.max(0, ultimoEnvio + PAUSA_TELEGRAM - Date.now()));
+            let r;
+            try {
+                r = await fetch(`${TELEGRAM_API}/bot${process.env.TELEGRAM_BOT_TOKEN}/${metodo}`, { method: 'POST', body: armar(), signal: AbortSignal.timeout(15 * 60000) });
+            } catch (e) {
+                throw new Error('No se pudo hablar con Telegram: ' + ((e.cause && e.cause.code) || e.name));
+            } finally { ultimoEnvio = Date.now(); }
+            const j = await r.json().catch(() => ({}));
+            if (r.ok && j.ok) return j.result;
+            if (r.status === 429 && i < 6) { await duerme((((j.parameters && j.parameters.retry_after) ?? 20) + 1) * 1000); continue; }
+            const m = String(j.description || r.statusText);
+            throw new Error(/message to edit not found/i.test(m) ? 'Ese mensaje ya no está en el canal.' : /can't be edited/i.test(m) ? 'Telegram no deja cambiar ese mensaje: no lo envió este bot.' : 'Telegram respondió: ' + m);
+        }
     });
+    turnoTelegram = va.catch(() => {});
+    return va;
+}
 
-    if (isTempFile && fs.existsSync(finalFilePath)) {
-        fs.unlinkSync(finalFilePath);
+function hacerPdf(filename, filePath) {
+    return new Promise((bien, mal) => {
+        const doc = new PDFDocument({ margin: 50, size: 'A4' });
+        const partes = [];
+        doc.on('data', d => partes.push(d));
+        doc.on('end', () => bien(Buffer.concat(partes)));
+        doc.on('error', mal);
+        doc.font('Helvetica-Bold').fontSize(18).text(path.basename(filename, '.txt'), { align: 'center' });
+        doc.moveDown(1.5);
+        doc.font('Helvetica').fontSize(11).lineGap(4).text(fs.readFileSync(filePath, 'utf8'), { align: 'justify', paragraphGap: 10 });
+        doc.end();
+    });
+}
+
+function rutaEnBiblioteca(filename) {
+    const filePath = path.resolve(DIR_DATOS, String(filename || ''));
+    if (!filePath.startsWith(DIR_DATOS + path.sep) || !fs.existsSync(filePath)) throw new Error('El archivo no existe en el servidor.');
+    return filePath;
+}
+
+// Lo que Telegram necesita para enseñarlo como música (o como video) y no como un archivo suelto.
+async function prepararEnvio(filename) {
+    const filePath = rutaEnBiblioteca(filename);
+    const ext = path.extname(filename).toLowerCase();
+    if (ext === '.txt') {
+        const nombre = path.basename(filename).replace(/\.txt$/i, '.pdf');
+        return { tipo: 'document', bytes: await hacerPdf(filename, filePath), mime: 'application/pdf', nombre, pie: `Transcripción en PDF: ${path.basename(filename, '.txt')}`, datos: {} };
     }
-
-    if (!tgResponse.ok) {
-        const errText = await tgResponse.text();
-        throw new Error(`Error API Telegram: ${tgResponse.statusText} - ${errText}`);
+    if (ext !== '.mp3' && ext !== '.mp4') return { tipo: 'document', bytes: leerParaEnviar(filePath), mime: 'application/octet-stream', nombre: path.basename(filename), pie: '', datos: {} };
+    const f = await fichas.asegurar(filename, { musica: ext === '.mp3' });
+    if (ext === '.mp3') {
+        // Si el MP3 está sonando no se deja escribir: los datos viajan igual, aparte.
+        try { await fichas.alArchivo(filename); } catch (e) { console.warn('[Fichas]', filename, e.message); }
+        const { seg } = await fichas.medir(filename);
+        return { tipo: 'audio', bytes: leerParaEnviar(filePath), mime: 'audio/mpeg', nombre: (nombreDeArchivo(f) || path.basename(filename, ext)) + ext, pie: pie(f), mini: await fichas.miniatura(filename, f),
+            datos: { title: f.titulo, ...(f.artista ? { performer: f.artista } : {}), duration: seg } };
     }
+    const m = await fichas.medir(filename);
+    return { tipo: 'video', bytes: leerParaEnviar(filePath), mime: 'video/mp4', nombre: path.basename(filename), pie: f.titulo, mini: await fichas.miniatura(filename, null),
+        datos: { duration: m.seg, width: m.ancho, height: m.alto, supports_streaming: true } };
+}
+function leerParaEnviar(filePath) {
+    const { size } = fs.statSync(filePath);
+    if (size > MAX_BOT) throw Object.assign(new Error(`El archivo supera el límite de 50MB de Telegram (${(size / 1048576).toFixed(1)}MB).`), { grande: true });
+    return fs.readFileSync(filePath);
+}
 
-    const resJson = await tgResponse.json();
-    const messageId = resJson.result.message_id;
+async function sendFileToTelegram(filename) {
+    const chatId = process.env.TELEGRAM_CHAT_ID;
+    if (!process.env.TELEGRAM_BOT_TOKEN || !chatId) throw new Error('Telegram Bot Token o Chat ID no configurados.');
+    const e = await prepararEnvio(filename);
+    const r = await pedirTelegram({ audio: 'sendAudio', video: 'sendVideo', document: 'sendDocument' }[e.tipo], () => {
+        const b = new FormData();
+        b.append('chat_id', chatId);
+        if (e.pie) b.append('caption', e.pie);
+        for (const [k, v] of Object.entries(e.datos)) b.append(k, String(v));
+        b.append(e.tipo, new Blob([e.bytes], { type: e.mime }), e.nombre);
+        if (e.mini) b.append('thumbnail', new Blob([e.mini], { type: 'image/jpeg' }), 'portada.jpg');
+        return b;
+    });
+    markFileAsSentToTelegram(filename, chatId, r.message_id);
+    fichas.anotarEnviada(filename);
+    return { chatId, messageId: r.message_id };
+}
 
-    // Guardar en log local
-    markFileAsSentToTelegram(filename, chatId, messageId);
+// Pone los datos a una canción que ya está en el canal, en su mismo mensaje: ni se repite ni cambia de sitio.
+async function corregirEnTelegram(filename, entry) {
+    const e = await prepararEnvio(filename);
+    await pedirTelegram('editMessageMedia', () => {
+        const b = new FormData();
+        b.append('chat_id', String(entry.chat_id));
+        b.append('message_id', String(entry.message_id));
+        b.append('media', JSON.stringify({ type: e.tipo, media: 'attach://archivo', caption: e.pie, ...e.datos, ...(e.mini ? { thumbnail: 'attach://portada' } : {}) }));
+        b.append('archivo', new Blob([e.bytes], { type: e.mime }), e.nombre);
+        if (e.mini) b.append('portada', new Blob([e.mini], { type: 'image/jpeg' }), 'portada.jpg');
+        return b;
+    });
+    fichas.anotarEnviada(filename);
+}
 
-    return { chatId, messageId };
+// ---- Bajar de YouTube
+// El cliente normal da el video en 1080p y el sonido en su mejor calidad. Los otros dos son por si
+// YouTube pide iniciar sesión; el último usa las cookies de Firefox.
+const INTENTOS_YT = [
+    [],
+    ['--extractor-args', 'youtube:player_client=tv_simply'],
+    ['--cookies-from-browser', 'firefox', '--extractor-args', 'youtube:player_client=mweb,web_creator']
+];
+const bajando = new Map();   // id de trabajo -> proceso
+function errorDeYoutube(m) {
+    if (/unavailable|private video|has been removed|not available in your country/i.test(m)) return 'Ese video ya no está disponible en YouTube (borrado, privado o bloqueado aquí).';
+    if (/sign in|not a bot|cookies/i.test(m)) return 'YouTube pide iniciar sesión para este video. Prueba con otro resultado; si pasa con todos, actualiza yt-dlp: winget upgrade yt-dlp.yt-dlp';
+    return 'YouTube no dejó bajarlo: ' + (m.replace(/^ERROR:\s*/, '').slice(0, 200) || 'sin detalle');
+}
+function ytDlp(job, args) {
+    return new Promise((bien, mal) => {
+        // En UTF-8: si no, en Windows los nombres con acentos vuelven cambiados.
+        const p = spawn('yt-dlp', args, { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } });
+        bajando.set(job.id, p);
+        let err = '', parte = 0;
+        const reloj = setTimeout(() => p.kill(), 60 * 60000);
+        p.stdout.on('data', data => {
+            for (const line of data.toString().split(/\r?\n|\r/)) {
+                if (/^\[download\] Destination:/.test(line)) parte++;
+                const m = line.match(/^\[download\]\s+([\d.]+)%(?:.*?\bat\s+(\S+))?(?:.*?\bETA\s+(\S+))?/);
+                // Un video llega en dos partes: la imagen y luego el sonido.
+                if (m) { job.progress = job.action !== 'mp4' ? m[1] * 0.95 : parte < 2 ? m[1] * 0.85 : 85 + m[1] * 0.1; job.speed = m[2] || ''; job.eta = m[3] || ''; }
+                if (/^\[(ExtractAudio|Merger|FixupM4a|VideoConvertor)\]/.test(line)) { job.status = 'converting'; job.fase = 'convirtiendo'; job.speed = job.eta = ''; }
+            }
+        });
+        p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+        p.on('error', e => { clearTimeout(reloj); bajando.delete(job.id); mal(Object.assign(new Error(e.code === 'ENOENT' ? 'No encuentro yt-dlp en esta laptop.' : e.message), { fatal: true })); });
+        p.on('close', code => {
+            clearTimeout(reloj); bajando.delete(job.id);
+            if (code === 0) bien(); else mal(new Error(err.split(/\r?\n/).filter(l => l.startsWith('ERROR')).join(' ') || 'código ' + code));
+        });
+    });
+}
+async function bajarDeYoutube(job, dir) {
+    if (!/^[\w-]{11}$/.test(job.videoId || '')) throw new Error('Ese enlace no es de un video.');
+    const ficha = path.join(dir, 'info.json'), alto = [480, 720, 1080].includes(+job.calidad) ? `[height<=${+job.calidad}]` : '';
+    const comunes = ['--no-update', '--no-playlist', '--newline', '--progress', '-o', path.join(dir, '%(title).150B.%(ext)s'),
+        '--print-to-file', 'after_move:%(.{id,title,track,artist,album,release_year,channel,duration,thumbnail,filepath})j', ficha,
+        ...(job.action === 'mp4'
+            ? ['-f', `bestvideo[vcodec^=avc1]${alto}+bestaudio[ext=m4a]/best[vcodec^=avc1]${alto}/best${alto}/best`, '--merge-output-format', 'mp4', '--remux-video', 'mp4', '--postprocessor-args', 'Merger+ffmpeg_o:-movflags +faststart']
+            : ['-f', 'bestaudio/best', '-x', '--audio-format', 'mp3'])];
+    const errores = [];
+    for (const extra of INTENTOS_YT) {
+        job.status = 'downloading'; job.fase = 'bajando'; job.progress = 0;
+        try {
+            await ytDlp(job, [...comunes, ...extra, `https://www.youtube.com/watch?v=${job.videoId}`]);
+            const info = JSON.parse(fs.readFileSync(ficha, 'utf8').trim().split('\n').pop());
+            if (!info.filepath || !fs.existsSync(info.filepath)) throw new Error('no encuentro el archivo que bajó');
+            return info;
+        } catch (e) {
+            if (job.cancelado) throw new Error('Cancelada.');
+            if (e.fatal) throw e;
+            errores.push(e.message); console.warn('[yt-dlp]', job.videoId, extra.join(' ') || '(normal)', '→', e.message);
+        }
+    }
+    throw new Error(errorDeYoutube([...new Set(errores)].join(' ')));
+}
+// De la carpeta temporal a la biblioteca, ya con su nombre y sus datos.
+async function archivar(job, info) {
+    const ext = path.extname(info.filepath).toLowerCase(), musica = job.action === 'mp3';
+    const f = await fichas.averiguar(path.relative(DIR_DATOS, info.filepath), { info, musica });
+    let nombre = (musica && f.seguro && f.artista && nombreDeArchivo(f)) || nombreDeArchivo({ titulo: path.basename(info.filepath, ext) }) || info.id;
+    for (let i = 2, base = nombre; fs.existsSync(path.join(DIR_DATOS, nombre + ext)); i++) {
+        if (Math.abs((await fichas.medir(nombre + ext)).seg - f.seg) <= 2) { job.yaEstaba = true; return nombre + ext; }   // es la misma: se queda la que había
+        nombre = `${base} (${i})`;
+    }
+    nombre += ext;
+    fs.renameSync(info.filepath, path.join(DIR_DATOS, nombre));
+    fs.utimesSync(path.join(DIR_DATOS, nombre), new Date(), new Date());
+    fichas.pon(nombre, f);
+    if (ext === '.mp3') try { await fichas.alArchivo(nombre); } catch (e) { console.warn('[Fichas]', e.message); }
+    return nombre;
 }
 
 // Ejecución del trabajo
@@ -327,7 +429,8 @@ function executeJob(job) {
             
             console.log(`[Cola Trabajos] Enviando archivo local a Telegram: ${job.file}`);
             sendFileToTelegram(job.file)
-                .then(() => {
+                .then(r => {
+                    job.telegram = { ok: true, messageId: r.messageId };
                     job.status = 'completed';
                     job.progress = 100;
                     resolve();
@@ -340,138 +443,44 @@ function executeJob(job) {
             return;
         }
 
-        const downloadFolder = DIR_DATOS;
-        job.status = 'downloading';
-        job.progress = 0;
-
-        let cmdArgs = [];
-        let filePath = '';
-        const url = `https://www.youtube.com/watch?v=${job.videoId}`;
-
-        if (job.action === 'mp4') {
-            cmdArgs = [
-                '-f', 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[vcodec^=avc1]/best',
-                '--merge-output-format', 'mp4',
-                '-o', `${downloadFolder}/%(title)s.%(ext)s`,
-                '--cookies-from-browser', 'firefox',
-                '--extractor-args', 'youtube:player_client=mweb,web_creator',
-                url
-            ];
-        } else {
-            cmdArgs = [
-                '-x',
-                '--audio-format', 'mp3',
-                '-o', `${downloadFolder}/%(title)s.%(ext)s`,
-                '--cookies-from-browser', 'firefox',
-                '--extractor-args', 'youtube:player_client=mweb,web_creator',
-                url
-            ];
-        }
-
-        console.log(`Ejecutando yt-dlp con argumentos:`, cmdArgs);
-        const ytProcess = spawn('yt-dlp', cmdArgs, { windowsHide: true });
-
-        ytProcess.stdout.on('data', (data) => {
-            const lines = data.toString().split('\n');
-            for (const line of lines) {
-                const progressRegex = /\[download\]\s+(\d+\.\d+)%\s+of\s+\S+\s+at\s+(\S+)\s+ETA\s+(\S+)/;
-                const match = line.match(progressRegex);
-                if (match) {
-                    job.progress = parseFloat(match[1]);
-                    job.speed = match[2];
-                    job.eta = match[3];
-                }
-
-                const destMatch = line.match(/Destination:\s+(.+)/);
-                if (destMatch) {
-                    filePath = destMatch[1].trim();
-                }
-
-                const alreadyMatch = line.match(/(?:\[download\]\s+)?(.+?)\s+has already been downloaded/);
-                if (alreadyMatch) {
-                    filePath = alreadyMatch[1].trim();
-                }
-
-                const mergerMatch = line.match(/\[Merger\]\s+Merging\s+formats\s+into\s+(.+)/);
-                if (mergerMatch) {
-                    filePath = mergerMatch[1].replace(/^["']|["']$/g, '').trim();
-                }
-            }
-        });
-
-        ytProcess.stderr.on('data', (data) => {
-            const line = data.toString();
-            if (line.includes('ERROR:')) {
-                console.error(`[yt-dlp error] ${line}`);
-            }
-        });
-
-        ytProcess.on('close', async (code) => {
-            if (code !== 0) {
-                job.status = 'failed';
-                job.error = `yt-dlp falló con código ${code}`;
-                resolve();
-                return;
-            }
-
-            if (!filePath || !fs.existsSync(filePath)) {
-                try {
-                    const ext = (job.action === 'mp4') ? '.mp4' : '.mp3';
-                    const files = fs.readdirSync(downloadFolder);
-                    const candidateFiles = files.map(f => {
-                        const fp = path.join(downloadFolder, f);
-                        const stat = fs.statSync(fp);
-                        return { fp, mtime: stat.mtimeMs };
-                    })
-                    .filter(f => f.fp.endsWith(ext))
-                    .sort((a, b) => b.mtime - a.mtime);
-
-                    if (candidateFiles.length > 0) {
-                        filePath = candidateFiles[0].fp;
-                    }
-                } catch (e) {
-                    console.error("Fallo buscando archivo en fallback:", e);
-                }
-            }
-
-            if (!filePath || !fs.existsSync(filePath)) {
-                job.status = 'failed';
-                job.error = 'No se encontró el archivo descargado en el servidor.';
-                resolve();
-                return;
-            }
-
-            job.file = path.basename(filePath);
-
-            if (job.action === 'transcribe') {
-                try {
-                    job.status = 'transcribing';
-                    job.progress = 20;
-                    await transcribeAudio(filePath, job);
-                    job.status = 'completed';
-                    job.progress = 100;
-                } catch (err) {
-                    job.status = 'failed';
-                    job.error = err.message;
-                }
-            } else {
-                job.status = 'completed';
-                job.progress = 100;
-            }
-
-            // AUTO-ENVIAR A TELEGRAM SI EL TRABAJO TIENE EL FLAG ACTIVO
-            if (job.status === 'completed' && job.sendToTelegram) {
-                try {
-                    console.log(`[Auto-Telegram] Enviando descarga de trabajo finalizado: ${job.file}`);
-                    await sendFileToTelegram(job.file);
-                } catch (tgErr) {
-                    console.error(`[Auto-Telegram Error] Fallo al enviar archivo ${job.file}:`, tgErr.message);
-                }
-            }
-
-            resolve();
-        });
+        ejecutarDescarga(job).catch(err => {
+            job.status = 'failed';
+            job.error = err.message;
+        }).then(resolve);
     });
+}
+
+async function ejecutarDescarga(job) {
+    const dir = path.join(DIR_TEMPORAL, job.id);
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        const info = await bajarDeYoutube(job, dir);
+        job.status = 'converting'; job.fase = 'datos'; job.progress = 96; job.speed = job.eta = '';
+        job.file = await archivar(job, info);
+    } finally { fs.rm(dir, { recursive: true, force: true }, () => {}); }
+
+    if (job.action === 'transcribe') {
+        job.status = 'transcribing'; job.fase = 'transcribiendo'; job.progress = 20;
+        await transcribeAudio(path.join(DIR_DATOS, job.file), job);
+        job.texto = job.file.replace(/\.[^/.]+$/, '') + '.txt';
+    }
+
+    // AUTO-ENVIAR A TELEGRAM SI EL TRABAJO TIENE EL FLAG ACTIVO
+    if (job.sendToTelegram) {
+        const ya = job.yaEstaba && getTelegramSentLog()[job.file];
+        if (ya && ya.message_id) job.telegram = { ok: true, messageId: ya.message_id, yaEstaba: true };
+        else {
+            job.status = 'converting'; job.fase = 'enviando'; job.progress = 98;
+            try {
+                console.log(`[Auto-Telegram] Enviando descarga de trabajo finalizado: ${job.file}`);
+                job.telegram = { ok: true, messageId: (await sendFileToTelegram(job.file)).messageId };
+            } catch (tgErr) {
+                console.error(`[Auto-Telegram Error] Fallo al enviar archivo ${job.file}:`, tgErr.message);
+                job.telegram = { ok: false, error: tgErr.message, grande: !!tgErr.grande };
+            }
+        }
+    }
+    job.status = 'completed'; job.fase = 'listo'; job.progress = 100;
 }
 
 // Helpers de Duplicados locales
@@ -606,6 +615,29 @@ async function resolveAndQueueSongs(songsList) {
     }
 }
 
+// Devuelve el ID si el texto es un enlace directo a un video de YouTube (shorts, watch, youtu.be, embed, live)
+function extractYoutubeVideoId(text) {
+    let parsed;
+    try {
+        parsed = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    } catch (e) {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^(www|m|music)\./, '');
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    let id = null;
+
+    if (host === 'youtu.be') {
+        id = segments[0];
+    } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+        if (segments[0] === 'watch') id = parsed.searchParams.get('v');
+        else if (['shorts', 'embed', 'live', 'v'].includes(segments[0])) id = segments[1];
+    }
+
+    return id && /^[\w-]{11}$/.test(id) ? id : null;
+}
+
 // --- Endpoints de API ---
 
 // 1. Buscar videos en Youtube
@@ -614,7 +646,12 @@ app.get('/api/search', (req, res) => {
     if (!query) return res.status(400).json({ error: 'Búsqueda requerida' });
 
     console.log(`Buscando en YouTube: ${query}`);
-    const process = spawn('yt-dlp', [`ytsearch15:${query}`, '--dump-json', '--flat-playlist'], { windowsHide: true });
+    // Un enlace directo se consulta tal cual: como texto de búsqueda YouTube no devuelve nada
+    const videoId = extractYoutubeVideoId(query);
+    const searchArgs = videoId
+        ? ['--dump-json', '--no-playlist', `https://www.youtube.com/watch?v=${videoId}`]
+        : [`ytsearch15:${query}`, '--dump-json', '--flat-playlist'];
+    const process = spawn('yt-dlp', searchArgs, { windowsHide: true });
 
     let stdout = '';
     let stderr = '';
@@ -628,6 +665,7 @@ app.get('/api/search', (req, res) => {
         }
 
         try {
+            const locales = getFilesRecursively(DIR_DATOS);
             const results = stdout.trim().split('\n')
                 .filter(line => line.trim().startsWith('{'))
                 .map(line => {
@@ -635,9 +673,12 @@ app.get('/api/search', (req, res) => {
                     return {
                         id: data.id,
                         title: data.title,
-                        thumbnail: (data.thumbnails && data.thumbnails.length > 0) ? data.thumbnails[0].url : `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg`,
+                        thumbnail: data.thumbnail || ((data.thumbnails && data.thumbnails.length > 0) ? data.thumbnails[0].url : `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg`),
                         url: data.url || `https://www.youtube.com/watch?v=${data.id}`,
                         duration: data.duration_string || 'N/A',
+                        channel: data.channel || data.uploader || '',
+                        seconds: Math.round(data.duration || 0),
+                        owned: isSongAlreadyDownloaded(data.title || '', locales),
                         isPlaylist: data._type === 'playlist' || data.webpage_url_basename === 'playlist' || (data.url && data.url.includes('list='))
                     };
                 });
@@ -675,7 +716,9 @@ app.get('/api/playlist-details', (req, res) => {
                     id: data.id,
                     title: data.title,
                     thumbnail: (data.thumbnails && data.thumbnails.length > 0) ? data.thumbnails[0].url : `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg`,
-                    duration: data.duration_string || 'N/A'
+                    duration: data.duration_string || 'N/A',
+                    channel: data.channel || data.uploader || '',
+                    seconds: Math.round(data.duration || 0)
                 };
             });
             res.json({ title: 'Lista de Reproducción', videos });
@@ -688,6 +731,9 @@ app.get('/api/playlist-details', (req, res) => {
 // 3. Crear trabajos de descarga/transcripción
 app.post('/api/action', (req, res) => {
     const { id, ids, action, title, videos, playlistTitle } = req.body;
+    // Opcionales: enviarlo al terminar, idioma de la transcripción ('auto', 'es', 'en') y calidad del video
+    const extra = { sendToTelegram: req.body.sendToTelegram === true, idioma: ['auto', 'es', 'en'].includes(req.body.idioma) ? req.body.idioma : undefined, calidad: +req.body.calidad || undefined };
+    const creados = [];
 
     if (videos && Array.isArray(videos)) {
         console.log(`Añadiendo a la cola: ${videos.length} videos en acción: ${action}`);
@@ -704,11 +750,13 @@ app.post('/api/action', (req, res) => {
                 eta: '',
                 error: null,
                 file: null,
+                ...extra,
                 addedAt: new Date()
             };
             addJob(job);
+            creados.push(jobId);
         });
-        return res.json({ message: 'Lote añadido a la cola de descargas', count: videos.length });
+        return res.json({ message: 'Lote añadido a la cola de descargas', count: videos.length, jobs: creados });
     }
 
     const actionIds = ids || [id];
@@ -732,18 +780,30 @@ app.post('/api/action', (req, res) => {
             eta: '',
             error: null,
             file: null,
+            ...extra,
             addedAt: new Date()
         };
         addJob(job);
+        creados.push(jobId);
     });
 
-    res.json({ message: 'Lote añadido a la cola de descargas', count: actionIds.length });
+    res.json({ message: 'Lote añadido a la cola de descargas', count: actionIds.length, jobs: creados });
 });
 
 // 4. Obtener estado de trabajos
 app.get('/api/jobs', (req, res) => {
     const jobsList = Array.from(jobs.values()).sort((a, b) => b.addedAt - a.addedAt);
     res.json(jobsList);
+});
+
+// 4b. Cancelar un trabajo que espera o que se está bajando
+app.post('/api/jobs/cancel', (req, res) => {
+    const job = jobs.get(String((req.body && req.body.id) || ''));
+    if (!job || !['pending', 'downloading'].includes(job.status) || job.action === 'telegram_send') return res.status(409).json({ error: 'Ese trabajo ya no se puede cancelar.' });
+    job.cancelado = true;
+    if (job.status === 'pending') { job.status = 'failed'; job.error = 'Cancelada.'; }
+    else if (bajando.has(job.id)) bajando.get(job.id).kill();
+    res.json({ ok: true });
 });
 
 // 5. Biblioteca local: Listar archivos
@@ -773,6 +833,7 @@ app.delete('/api/library', (req, res) => {
             
             // ELIMINAR DEL REGISTRO DE TELEGRAM TAMBIÉN SI EXISTE
             removeFileFromTelegramLog(relPath);
+            fichas.quitar(relPath);
 
             res.json({ message: 'Archivo eliminado correctamente' });
         } else {
@@ -841,10 +902,10 @@ app.post('/api/telegram/send', async (req, res) => {
     if (!filename) return res.status(400).json({ error: 'Nombre de archivo requerido' });
 
     try {
-        await sendFileToTelegram(filename);
-        res.json({ message: 'Archivo enviado correctamente a Telegram.' });
+        const r = await sendFileToTelegram(filename);
+        res.json({ messageId: r.messageId, message: 'Archivo enviado correctamente a Telegram.' });
     } catch (e) {
-        res.status(500).json({ error: 'Fallo al enviar a Telegram', details: e.message });
+        res.status(500).json({ error: 'Fallo al enviar a Telegram', details: e.message, grande: !!e.grande });
     }
 });
 
@@ -913,15 +974,17 @@ app.get('/api/telegram/sync-status', (req, res) => {
 
 // 12. Telegram Sync: Marcar como enviado
 app.post('/api/telegram/sync-mark-sent', (req, res) => {
-    const { filenames } = req.body;
+    const { filenames, messageId } = req.body;
     if (!filenames || !Array.isArray(filenames)) {
         return res.status(400).json({ error: 'Nombres de archivos requeridos' });
     }
 
     try {
         const chatId = process.env.TELEGRAM_CHAT_ID || 'sync_manual';
+        // message_id = 0 para marcas manuales. El panel sí sabe el número cuando sube él un video grande.
+        const numero = filenames.length === 1 && Number.isInteger(messageId) && messageId > 0 ? messageId : 0;
         filenames.forEach(filename => {
-            markFileAsSentToTelegram(filename, chatId, 0); // message_id = 0 para marcas manuales
+            markFileAsSentToTelegram(filename, chatId, numero);
         });
         res.json({ message: 'Archivos marcados como enviados localmente.' });
     } catch (e) {
@@ -1070,19 +1133,31 @@ app.post('/api/library/rename', (req, res) => {
     }
 
     try {
+        renombrarArchivo(oldFilename, newFilename);
+        // Un video no tiene otro sitio donde corregir su título, y es lo que Telegram pone debajo: pasa a ser su nombre nuevo.
+        if (/\.mp4$/i.test(newFilename) && fichas.de(newFilename)) fichas.editar(newFilename, { titulo: path.basename(newFilename, path.extname(newFilename)), artista: '' });
+        res.json({ message: 'Archivo renombrado correctamente.', newFilename });
+    } catch (e) {
+        if (!e.http) console.error("Error al renombrar archivo:", e);
+        res.status(e.http || 500).json(e.http ? { error: e.message } : { error: 'Fallo al renombrar el archivo', details: e.message });
+    }
+});
+const falloHttp = (http, m) => Object.assign(new Error(m), { http });
+function renombrarArchivo(oldFilename, newFilename) {
+    {
         const safeOldPath = path.resolve(DIR_DATOS, oldFilename);
         const safeNewPath = path.resolve(DIR_DATOS, newFilename);
 
         if (!safeOldPath.startsWith(DIR_DATOS) || !safeNewPath.startsWith(DIR_DATOS)) {
-            return res.status(403).json({ error: 'Acceso denegado.' });
+            throw falloHttp(403, 'Acceso denegado.');
         }
 
         if (!fs.existsSync(safeOldPath)) {
-            return res.status(404).json({ error: 'El archivo original no existe.' });
+            throw falloHttp(404, 'El archivo original no existe.');
         }
 
         if (fs.existsSync(safeNewPath) && safeOldPath.toLowerCase() !== safeNewPath.toLowerCase()) {
-            return res.status(400).json({ error: 'Ya existe un archivo con el nuevo nombre.' });
+            throw falloHttp(400, 'Ya existe un archivo con el nuevo nombre.');
         }
 
         // Físicamente renombrar el archivo principal
@@ -1130,13 +1205,112 @@ app.post('/api/library/rename', (req, res) => {
             console.log(`[Rename] Registro de Telegram actualizado.`);
         }
 
-        res.json({ message: 'Archivo renombrado correctamente.', newFilename });
-    } catch (e) {
-        console.error("Error al renombrar archivo:", e);
-        res.status(500).json({ error: 'Fallo al renombrar el archivo', details: e.message });
+        fichas.renombrar(oldFilename, newFilename);
     }
+}
+
+// ---- Fichas: ordenar la música (2026-12-27) ----------------------------------------
+// Las usa el reproductor del panel Sentinel Phone, de servidor a servidor.
+app.get('/api/estado', (req, res) => {
+    res.json({ ok: true, fichas: true, chat: process.env.TELEGRAM_CHAT_ID || '', telegram: !!(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID), openai: !!process.env.OPENAI_API_KEY,
+        catalogo: fichas.t.ajustes.catalogo, activos: [...jobs.values()].filter(j => !['completed', 'failed'].includes(j.status)).length });
 });
 
-app.listen(port, () => {
-    console.log(`YouTube Pro Server running at http://localhost:${port}`);
+// Una sola tarea larga a la vez, en segundo plano. Lo hecho queda guardado: si se corta, se sigue por donde iba.
+const tarea = { que: '', total: 0, hechas: 0, mal: 0, ahora: '', aviso: '', parar: false };
+function empezarTarea(que, nombres, paso) {
+    if (tarea.que) throw falloHttp(409, 'Ya hay una tarea en marcha. Espera a que termine o párala.');
+    Object.assign(tarea, { que, total: nombres.length, hechas: 0, mal: 0, ahora: '', aviso: '', parar: false });
+    (async () => {
+        let seguidos = 0;
+        for (const n of nombres) {
+            if (tarea.parar) break;
+            tarea.ahora = n;
+            try { await paso(n); seguidos = 0; } catch (e) {
+                console.warn(`[Fichas] ${que}: ${n}:`, e.message);
+                tarea.mal++; fichas.anotarFallo(e.nombre || n, e.message);
+                if (++seguidos >= 4) { tarea.aviso = `Se paró después de cuatro fallos seguidos. El último: ${e.message}`; break; }
+            }
+            tarea.hechas++;
+        }
+        tarea.que = ''; tarea.ahora = '';
+    })();
+}
+const rutaFicha = fn => async (req, res) => {
+    try { res.json((await fn(req.body || {}, req)) || { ok: true }); } catch (e) { if (!e.http) console.warn('[Fichas]', e.message); res.status(e.http || 400).json({ error: e.message }); }
+};
+const mp3s = () => getFilesRecursively(DIR_DATOS).filter(f => f.ext === '.mp3');
+const pedidos = l => { const hay = new Set(mp3s().map(f => f.name)); return (Array.isArray(l) ? l : []).map(String).filter(n => hay.has(n)); };
+
+app.get('/api/fichas', rutaFicha(() => {
+    const log = getTelegramSentLog(), veces = new Map();
+    const canciones = mp3s().map(a => {
+        const f = fichas.de(a.name), id = (log[a.name] && log[a.name].message_id) || 0, { hecha, ...x } = f || {};
+        const k = f && f.artista ? llano(principal(f.artista)) + '|' + llano(principal(f.titulo)) : ''; if (k) veces.set(k, (veces.get(k) || 0) + 1);
+        return { ...x, nombre: a.name, id, mtime: +a.mtime, estado: fichas.estado(a.name, id > 0), k };
+    });
+    for (const c of canciones) { if (c.k && veces.get(c.k) > 1) c.repetida = true; delete c.k; }
+    return { canciones, tarea, catalogo: fichas.t.ajustes.catalogo, chat: process.env.TELEGRAM_CHAT_ID || '' };
+}));
+app.post('/api/fichas/ajustes', rutaFicha(({ catalogo }) => { fichas.t.ajustes.catalogo = catalogo === true; fichas.guardar(); }));
+// Averiguar los datos. Pulsar el botón es el permiso para consultar el catálogo; solo viaja el nombre de cada canción.
+app.post('/api/fichas/buscar', rutaFicha(({ nombres }) => {
+    const l = nombres ? pedidos(nombres) : mp3s().map(f => f.name).filter(n => { const f = fichas.de(n); return !f || f.aviso || (f.de !== 'mano' && !f.seguro); });
+    if (!l.length) throw falloHttp(400, 'No queda ninguna canción por buscar.');
+    empezarTarea('buscar', l, async n => { const antes = fichas.de(n), f = await fichas.averiguar(n, { catalogo: true }); if (antes) { f.portada ||= antes.portada || ''; if (antes.video) f.video ||= antes.video; } fichas.pon(n, f); if (f.aviso) throw new Error(f.aviso); });
+    return { ok: true, total: l.length };
+}));
+app.post('/api/fichas/aplicar', rutaFicha(({ nombres, renombrar }) => {
+    const l = pedidos(nombres).filter(n => fichas.de(n));
+    if (!l.length) throw falloHttp(400, 'Elige al menos una canción.');
+    empezarTarea('aplicar', l, async n => {
+        const f = fichas.de(n);
+        if (renombrar !== false && f.artista) {
+            const nuevo = path.posix.join(path.posix.dirname(n), nombreDeArchivo(f) + '.mp3').replace(/^\.\//, '');
+            if (nuevo !== n && (nuevo.toLowerCase() === n.toLowerCase() || !fs.existsSync(path.join(DIR_DATOS, nuevo)))) { renombrarArchivo(n, nuevo); n = nuevo; }
+        }
+        try {
+            await fichas.alArchivo(n);
+            const envio = getTelegramSentLog()[n];
+            if (envio && envio.message_id && fichas.estado(n, true) !== 'hecha') await corregirEnTelegram(n, envio);
+        } catch (e) { throw Object.assign(e, { nombre: n }); }
+    });
+    return { ok: true, total: l.length };
+}));
+app.post('/api/fichas/parar', rutaFicha(() => { tarea.parar = true; }));
+const deApple = u => /^https:\/\/[\w-]+\.mzstatic\.com\/[^\s"'<>]+$/.test(u) || (!!process.env.CATALOGO_URL && u.startsWith(process.env.CATALOGO_URL + '/'));   // lo segundo, solo en las pruebas
+app.post('/api/fichas/guardar', rutaFicha(async ({ nombre, portadaUrl, ...c }) => {
+    if (!pedidos([nombre]).length) throw falloHttp(404, 'Esa canción no está en la biblioteca.');
+    const f = fichas.editar(nombre, c);
+    if (portadaUrl) { if (!deApple(String(portadaUrl))) throw falloHttp(400, 'Esa imagen no vale.'); f.portada = await fichas.guardarPortada(portadaUrl); }
+    fichas.guardar();
+    return { ok: true, ficha: f };
+}));
+// Para las dudosas: lo que ofrece el catálogo, y elige el dueño.
+app.post('/api/fichas/candidatas', rutaFicha(async ({ texto }) => {
+    const t = String(texto || '').trim().slice(0, 150); if (!t) throw falloHttp(400, 'Escribe el artista y el título.');
+    const vistas = new Set();
+    return { lista: (await fichas.preguntar(t)).map(c => ({ ...elegir({ artista: c.artistName || '', titulo: c.trackName || '' }, [c]), seg: Math.round((c.trackTimeMillis || 0) / 1000) })).filter(c => { const k = [c.titulo, c.artista, c.album].join('|'); return c.titulo && !vistas.has(k) && vistas.add(k); }).slice(0, 8) };
+}));
+app.get('/api/fichas/imagen', async (req, res) => {
+    const u = String(req.query.u || ''); if (!deApple(u)) return res.status(400).end();
+    try { const r = await fetch(u, { signal: AbortSignal.timeout(15000), redirect: 'error' }); if (!r.ok || !/^image\//.test(r.headers.get('content-type') || '')) return res.status(404).end(); res.type(r.headers.get('content-type')).set('Cache-Control', 'private, max-age=86400').send(Buffer.from(await r.arrayBuffer())); } catch { res.status(404).end(); }
+});
+app.get('/api/fichas/portada/:n', (req, res) => {
+    const p = fichas.rutaPortada(req.params.n); if (!p) return res.status(404).end();
+    res.set('Cache-Control', 'private, max-age=31536000, immutable').sendFile(p);
+});
+// Lo que hace falta para que el panel suba un video que al bot no le cabe.
+app.get('/api/fichas/envio', rutaFicha(async (_b, req) => {
+    const n = String(req.query.f || ''); rutaEnBiblioteca(n); if (!/\.mp4$/i.test(n)) throw falloHttp(400, 'Solo para videos.');
+    const f = await fichas.asegurar(n, { musica: false }), m = await fichas.medir(n), mini = await fichas.miniatura(n, null);
+    return { titulo: f.titulo, seg: m.seg, ancho: m.ancho, alto: m.alto, mini: mini ? mini.toString('base64') : '' };
+}));
+
+
+// En las dos direcciones locales: «localhost» puede ser cualquiera de ellas. Sin IPv6 basta la primera.
+for (const casa of ['127.0.0.1', '::1']) app.listen(port, casa, e => {
+    if (!e) { if (casa === '127.0.0.1') console.log(`YouTube Pro Server running at http://localhost:${port}`); return; }
+    if (casa === '127.0.0.1') throw e;
+    console.warn('Sin IPv6 local:', e.message);
 });
